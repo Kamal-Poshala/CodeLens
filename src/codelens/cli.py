@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from codelens import __version__
 from codelens.analyzer import ProjectAnalyzer
+from codelens.compare import compare_reports, render_comparison
 from codelens.config import AnalysisConfig
+from codelens.models import ProjectReport
 from codelens.parsers import registry
 from codelens.reporting import available_formats, get_reporter
+from codelens.sources import SourceError, is_git_url, prepare_source
 
 EXIT_OK = 0
 EXIT_THRESHOLD_EXCEEDED = 1
@@ -28,7 +33,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
     analyze = sub.add_parser("analyze", help="analyze a project folder")
     analyze.add_argument(
-        "path", nargs="?", default=".", help="project root (default: current folder)"
+        "path",
+        nargs="?",
+        default=".",
+        help="project folder or public https git URL (default: current folder)",
     )
     analyze.add_argument(
         "-f", "--format", default="text", choices=available_formats(), help="output format"
@@ -66,15 +74,35 @@ def _build_parser() -> argparse.ArgumentParser:
     analyze.add_argument("-q", "--quiet", action="store_true", help="no progress output")
 
     sub.add_parser("languages", help="list supported languages")
+
+    compare = sub.add_parser("compare", help="compare two JSON reports of the same project")
+    compare.add_argument("base", type=Path, help="older report (from `analyze -f json`)")
+    compare.add_argument("head", type=Path, help="newer report")
+    compare.add_argument("-f", "--format", default="text", choices=["text", "json"])
+    compare.add_argument("--complexity-threshold", type=int, default=10)
+    compare.add_argument(
+        "--fail-on-regression",
+        action="store_true",
+        help="exit with status 1 if the newer report adds hotspots or import cycles",
+    )
+
+    serve = sub.add_parser("serve", help="run the REST API (needs the [server] extra)")
+    serve.add_argument("--host", default="127.0.0.1")
+    serve.add_argument("--port", type=int, default=8000)
+    serve.add_argument("--reload", action="store_true", help="restart on code changes (dev)")
+    serve.add_argument(
+        "--allow-root",
+        action="append",
+        default=[],
+        type=Path,
+        metavar="DIR",
+        help="let the API analyze local folders under DIR (repeatable)",
+    )
+    serve.add_argument("--db", metavar="URL", help="database URL (default sqlite:///codelens.db)")
     return parser
 
 
 def _cmd_analyze(args: argparse.Namespace) -> int:
-    root = Path(args.path)
-    if not root.is_dir():
-        print(f"codelens: not a directory: {root}", file=sys.stderr)
-        return EXIT_USAGE
-
     config = AnalysisConfig(
         languages=frozenset(args.language) if args.language else None,
         exclude=tuple(args.exclude),
@@ -90,7 +118,18 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         count += 1
         print(f"\r  analyzing {count} files...", end="", file=sys.stderr, flush=True)
 
-    report = ProjectAnalyzer(config).analyze(root, on_file=progress if show_progress else None)
+    try:
+        if is_git_url(args.path) and show_progress:
+            print(f"  cloning {args.path}...", file=sys.stderr, flush=True)
+        with prepare_source(args.path) as source:
+            report = ProjectAnalyzer(config).analyze(
+                source.path, on_file=progress if show_progress else None
+            )
+    except SourceError as exc:
+        print(f"codelens: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    if is_git_url(args.path):
+        report.root = args.path  # not the temporary checkout
     if show_progress:
         print("\r" + " " * 40 + "\r", end="", file=sys.stderr, flush=True)
 
@@ -118,11 +157,53 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def _cmd_languages() -> int:
+def _cmd_languages(_args: argparse.Namespace) -> int:
     for language in registry.languages:
         status = "ok" if registry.is_available(language) else "grammar not installed"
         exts = " ".join(registry.extensions_for(language))
         print(f"{language:<12} {exts:<24} {status}")
+    return EXIT_OK
+
+
+def _load_report(path: Path) -> ProjectReport:
+    return ProjectReport.from_dict(json.loads(path.read_text(encoding="utf-8")))
+
+
+def _cmd_compare(args: argparse.Namespace) -> int:
+    try:
+        base, head = _load_report(args.base), _load_report(args.head)
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"codelens: cannot read report: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    comparison = compare_reports(base, head, args.complexity_threshold)
+    if args.format == "json":
+        sys.stdout.write(json.dumps(comparison.to_dict(), indent=2) + "\n")
+    else:
+        sys.stdout.write(render_comparison(comparison))
+    if args.fail_on_regression and comparison.has_regressions:
+        return EXIT_THRESHOLD_EXCEEDED
+    return EXIT_OK
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:  # pragma: no cover - starts a server
+    try:
+        import uvicorn
+    except ImportError:
+        print('codelens: install the server extra: pip install "codelens[server]"', file=sys.stderr)
+        return EXIT_USAGE
+    # The app factory reads its settings from the environment (also under --reload).
+    if args.allow_root:
+        roots = [str(p.resolve()) for p in args.allow_root]
+        os.environ["CODELENS_ALLOWED_ROOTS"] = os.pathsep.join(roots)
+    if args.db:
+        os.environ["CODELENS_DATABASE_URL"] = args.db
+    uvicorn.run(
+        "codelens.api.app:create_app",
+        factory=True,
+        host=args.host,
+        port=args.port,
+        reload=args.reload,
+    )
     return EXIT_OK
 
 
@@ -134,9 +215,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             reconfigure(errors="replace")
 
     args = _build_parser().parse_args(argv)
-    if args.command == "analyze":
-        return _cmd_analyze(args)
-    return _cmd_languages()
+    commands: dict[str, Callable[[argparse.Namespace], int]] = {
+        "analyze": _cmd_analyze,
+        "compare": _cmd_compare,
+        "serve": _cmd_serve,
+        "languages": _cmd_languages,
+    }
+    return commands[args.command](args)
 
 
 if __name__ == "__main__":

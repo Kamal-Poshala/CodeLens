@@ -10,3 +10,4 @@ dist/
 .coverage
 htmlcov/
 codelens-report.*
+codelens.db*

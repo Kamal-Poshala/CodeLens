@@ -6,7 +6,7 @@ CodeLens reads a codebase and tells you useful things about it:
 - **Where the risky parts are**: the most complex, longest and widest functions, oversized files, files that fail to parse.
 - **How the pieces connect**: an internal dependency graph, the most depended-on files, circular dependencies, and every third-party and standard-library package in use.
 
-It parses real syntax trees with [tree-sitter](https://tree-sitter.github.io/), so the same analysis works across **Python, JavaScript and Java**, and new languages plug in as a single class.
+It parses real syntax trees with [tree-sitter](https://tree-sitter.github.io/), so the same analysis works across **Python, JavaScript and Java**, and new languages plug in as a single class. Use it as a CLI, or run it as a REST service that stores every analysis and shows how a codebase changes over time.
 
 ```text
 $ codelens analyze ./pip
@@ -39,21 +39,66 @@ Requires Python 3.10+.
 ```bash
 python -m venv .venv
 .venv/Scripts/activate          # Windows;  source .venv/bin/activate on macOS/Linux
-pip install -e ".[dev]"
+pip install -e ".[dev]"         # everything; use ".[server]" for the API only, "." for the CLI only
 ```
 
 ## Usage
 
 ```bash
 codelens analyze path/to/project                 # readable report in the terminal
+codelens analyze https://github.com/pallets/flask # any public git repo (shallow clone, then deleted)
 codelens analyze . -f json -o report.json        # machine-readable, full detail
 codelens analyze . -f markdown -o REPORT.md      # for PRs and wikis
 codelens analyze . -l python -x "tests/*"        # one language, skip tests
 codelens analyze . --fail-over 15                # exit 1 if any function's complexity > 15 (CI gate)
 codelens languages                               # supported languages and extensions
+codelens compare old.json new.json               # what got better or worse between two reports
+codelens compare old.json new.json --fail-on-regression   # exit 1 on new hotspots or import cycles
 ```
 
 `.gitignore` is respected by default, and dependency folders (`node_modules`, `.venv`, `build`, `target`, ...) are always skipped.
+
+## REST API
+
+```bash
+codelens serve --allow-root ~/code          # http://127.0.0.1:8000, interactive docs at /docs
+```
+
+```bash
+# register a project (a public git URL, or a folder under an allowed root)
+curl -X POST localhost:8000/projects -H "content-type: application/json" \
+     -d '{"source": "https://github.com/pallets/flask"}'
+# start an analysis: returns 202 immediately, runs in the background
+curl -X POST localhost:8000/projects/1/analyses
+# poll until status is "completed"
+curl localhost:8000/analyses/1
+# ask questions with SQL-backed filters
+curl "localhost:8000/analyses/1/functions?min_complexity=15&path_prefix=src/flask/"
+```
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /projects`, `GET /projects`, `GET/DELETE /projects/{id}` | Register and manage projects |
+| `POST /projects/{id}/analyses` | Start an analysis (202 + background job) |
+| `GET /projects/{id}/analyses` | Analysis history, newest first |
+| `GET /projects/{id}/trend` | Headline metrics across completed analyses, for charts |
+| `GET /analyses/{id}` | Status, timing, analyzed commit SHA, summary |
+| `GET /analyses/{id}/report?format=json\|markdown\|text` | The full report |
+| `GET /analyses/{id}/functions` | Functions filtered by complexity, language, path; sorted, paginated |
+| `GET /analyses/{id}/files` | Files sorted by size, complexity or fan-in |
+| `GET /analyses/{id}/dependencies` | Import graph, external packages, cycles |
+| `GET /analyses/{id}/compare?base={id}` | What changed since an earlier analysis |
+| `POST /snippets/analyze` | Analyze one file sent in the body, synchronously |
+
+Configuration comes from environment variables:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `CODELENS_DATABASE_URL` | `sqlite:///codelens.db` | Any SQLAlchemy URL, e.g. `postgresql+psycopg://...` |
+| `CODELENS_ALLOWED_ROOTS` | *(empty)* | Folders the API may read (`os.pathsep`-separated). Empty means local paths are refused. |
+| `CODELENS_ALLOW_GIT` | `true` | Allow `https://` git sources |
+| `CODELENS_WORKSPACE` | system temp | Where git sources are cloned |
+| `CODELENS_CLONE_TIMEOUT` | `120` | Seconds before a clone is abandoned |
 
 ## What the metrics mean
 
@@ -69,10 +114,14 @@ codelens languages                               # supported languages and exten
 ## Architecture
 
 ```
-            CLI (argparse)            REST API (stage 2)
-                 \                        /
-                  v                      v
-               ProjectAnalyzer.analyze(root, config)  -> ProjectReport
+                                  REST API (FastAPI)
+                                  routes -> AnalysisService -> Repository (ABC)
+                                                 |                 |
+            CLI (argparse)                       |           SqlRepository
+                 \                               |        (SQLAlchemy: SQLite/Postgres)
+                  v                              v
+       prepare_source (folder | git clone) -> ProjectAnalyzer.analyze(root, config) -> ProjectReport
+                                                                    compare_reports(base, head)
                   |            |             |
           discover_files   ParserRegistry   build_dependency_graph
            (.gitignore)    (factory)        (resolution + cycles)
@@ -94,7 +143,18 @@ src/codelens/
     registry.py       ParserRegistry: the factory
     python_parser.py  javascript_parser.py  java_parser.py
   reporting/          Reporter interface + text, JSON and Markdown renderers
+  compare.py          diff two reports: metric deltas, worse/better functions, new cycles
+  sources.py          local folder validation and safe shallow git clones
   cli.py              thin argparse layer
+  storage/
+    repository.py     Repository interface + domain records (Project, AnalysisRecord)
+    sql.py            SQLAlchemy models and the SqlRepository implementation
+  api/
+    app.py            create_app() factory: wiring, lifespan, error-to-status mapping
+    routes.py         HTTP endpoints only; no business rules
+    service.py        AnalysisService: the use cases (validate, run, record failures)
+    schemas.py        Pydantic request/response models (the /docs contract)
+    settings.py       CODELENS_* environment configuration
 ```
 
 ### Design decisions
@@ -108,6 +168,14 @@ src/codelens/
 **Dependency resolution belongs to each language.** Python resolves `from ..core import x` against package directories, JavaScript resolves `./lib` to `lib/index.js`, Java expands `import com.acme.*` to every class in the package. The graph builder only asks each parser for the names a file can be imported by (`module_keys`) and the names an import could mean (`import_candidates`), then matches them. Ambiguous matches are dropped instead of guessed.
 
 **Layers from the start.** The analyzer returns plain data (`ProjectReport`) and never prints; reporters never analyze; the CLI only wires the two together. Every model serializes to and from dicts, so stage 2 can store reports in a database and serve them over HTTP without touching the core.
+
+**Repository pattern for storage.** The API depends on the `Repository` interface, never on SQLAlchemy. `SqlRepository` runs on SQLite for development and PostgreSQL in production by changing one URL; tests run against in-memory SQLite.
+
+**Each analysis is stored twice, on purpose.** The full report is kept as JSON so any report can be rebuilt exactly. Every file and function is also a row with indexes, so "functions over complexity 20 under `src/api/`" is a SQL query, not a scan through a large JSON document. Headline numbers are copied onto the analysis row so history and trend queries never touch the big columns.
+
+**Long work happens off the request.** Starting an analysis returns `202 Accepted` with an ID to poll. Failures are recorded on the analysis (with the reason) instead of crashing the worker, and on startup any analysis a restart cut short is marked failed instead of staying "running" forever. Stage 3 will replace the in-process background task with a proper job queue; the service API stays the same.
+
+**Untrusted input is fenced in.** The API reads local folders only under configured roots (`..` tricks are resolved first), and git sources must be credential-free `https://` URLs. Git runs with prompts disabled, only the https protocol allowed, a timeout, and a shallow clone that is always deleted afterwards.
 
 **No recursion on syntax trees.** Every tree walk and the cycle finder use explicit stacks, so deeply nested generated code cannot hit Python's recursion limit (there's a test with a 5,000-file import chain).
 
@@ -139,7 +207,7 @@ Then import the module in `parsers/__init__.py` and add `tree-sitter-go` to the 
 ## Development
 
 ```bash
-pytest --cov=codelens     # 51 tests, ~94% coverage
+pytest --cov=codelens     # 85 tests, ~95% coverage
 ruff check src tests && ruff format --check src tests
 mypy src                  # strict mode
 ```
@@ -147,12 +215,14 @@ mypy src                  # strict mode
 ## Roadmap
 
 1. **CLI analyzer** - done: multi-language parsing, metrics, dependency graph, text/JSON/Markdown reports, CI gate.
-2. **REST service + database** - expose `ProjectAnalyzer` over HTTP, persist reports, compare runs over time.
-3. **Containerized platform + CI/CD** - Docker image, automated test/lint/build pipeline, CodeLens gating its own complexity.
+2. **REST service + database** - done: FastAPI service, SQLAlchemy storage, background analyses of folders or git URLs, queryable functions/files, history, trends and run-to-run comparison.
+3. **Containerized platform + CI/CD** - Docker image, docker-compose with PostgreSQL, a job queue for analyses, database migrations, and a CI pipeline where CodeLens gates its own complexity.
 4. **RAG / LLM layer** - index functions and classes, retrieve the relevant code for a question, and have a language model answer from the actual source.
 
 ## Known limitations
 
 - Java classes in the same package can use each other without an import; those edges are not detected yet.
 - JavaScript resolution covers relative imports; path aliases (`@/components`) and TypeScript are not handled yet.
+- Background analyses run inside the API process: they are lost if it restarts (and are then marked failed). A separate worker queue is planned for stage 3.
+- The schema is created with `create_all`; versioned migrations (Alembic) arrive with PostgreSQL in stage 3.
 - Python imports are resolved against every suffix of a file's path, so two modules with the same name reached by a short import are reported as unresolved rather than guessed.
