@@ -27,14 +27,21 @@ log = logging.getLogger("codelens.api")
 def create_app(settings: Settings | None = None, repository: Repository | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
     owns_repo = repository is None
-    repo = repository or SqlRepository.from_url(settings.database_url)
+    repo = repository or SqlRepository.from_url(
+        settings.database_url, migrate=settings.auto_migrate
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        # Background work does not survive a restart; don't leave it "running" forever.
-        interrupted = repo.fail_unfinished("interrupted: the server restarted")
-        if interrupted:
-            log.warning("marked %d unfinished analyses as failed", interrupted)
+        if not repo.schema_is_current():
+            # Start anyway so /health/ready can say why we are not ready.
+            log.warning("database schema is out of date: run `codelens db upgrade`")
+        elif settings.execution == "inline":
+            # In-process work does not survive a restart; don't leave it "running"
+            # forever. (In queue mode workers own that work and recover it themselves.)
+            interrupted = repo.fail_unfinished("interrupted: the server restarted")
+            if interrupted:
+                log.warning("marked %d unfinished analyses as failed", interrupted)
         yield
         if owns_repo:
             repo.close()

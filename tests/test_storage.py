@@ -20,8 +20,8 @@ MakeProject = Callable[[dict[str, str]], Path]
 
 
 @pytest.fixture
-def repo() -> Iterator[SqlRepository]:
-    repository = SqlRepository.from_url("sqlite://")
+def repo(db_url: str) -> Iterator[SqlRepository]:
+    repository = SqlRepository.from_url(db_url)
     yield repository
     repository.close()
 
@@ -60,7 +60,8 @@ def test_analysis_lifecycle(repo: SqlRepository, report: ProjectReport) -> None:
     analysis = repo.create_analysis(project.id)
     assert analysis.status is AnalysisStatus.PENDING
 
-    repo.mark_running(analysis.id)
+    assert repo.claim(analysis.id, "worker-1", lease_seconds=60)
+    assert not repo.claim(analysis.id, "worker-2", lease_seconds=60)  # already taken
     assert repo.get_analysis(analysis.id).status is AnalysisStatus.RUNNING  # type: ignore[union-attr]
 
     done = repo.save_result(analysis.id, report, revision="abc123")
@@ -80,7 +81,7 @@ def test_failures_and_restart_recovery(repo: SqlRepository) -> None:
     assert repo.get_analysis(failed.id).error == "boom"  # type: ignore[union-attr]
 
     stuck = [repo.create_analysis(project.id) for _ in range(2)]
-    repo.mark_running(stuck[0].id)
+    assert repo.claim(stuck[0].id, "worker-1", lease_seconds=60)
     assert repo.fail_unfinished("restarted") == 2
     assert all(repo.get_analysis(a.id).status is AnalysisStatus.FAILED for a in stuck)  # type: ignore[union-attr]
 
@@ -88,8 +89,9 @@ def test_failures_and_restart_recovery(repo: SqlRepository) -> None:
 def test_unknown_ids_raise(repo: SqlRepository) -> None:
     with pytest.raises(NotFoundError):
         repo.create_analysis(999)
+    assert not repo.claim(999, "worker-1", lease_seconds=60)
     with pytest.raises(NotFoundError):
-        repo.mark_running(999)
+        repo.mark_failed(999, "nope")
     assert repo.get_analysis(999) is None
     assert repo.get_report(999) is None
 

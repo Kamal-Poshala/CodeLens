@@ -33,8 +33,8 @@ def project_dir(make_project: MakeProject) -> Path:
 
 
 @pytest.fixture
-def client(project_dir: Path) -> Iterator[TestClient]:
-    settings = Settings(database_url="sqlite://", allowed_roots=(project_dir.parent.resolve(),))
+def client(project_dir: Path, db_url: str) -> Iterator[TestClient]:
+    settings = Settings(database_url=db_url, allowed_roots=(project_dir.parent.resolve(),))
     with TestClient(create_app(settings)) as test_client:
         yield test_client
 
@@ -125,9 +125,9 @@ def test_errors_map_to_status_codes(client: TestClient, project_dir: Path, tmp_p
     assert duplicate.status_code == 409
 
 
-def test_report_of_unfinished_analysis_is_a_conflict(project_dir: Path) -> None:
-    settings = Settings(database_url="sqlite://", allowed_roots=(project_dir.parent.resolve(),))
-    repo = SqlRepository.from_url("sqlite://")
+def test_report_of_unfinished_analysis_is_a_conflict(project_dir: Path, db_url: str) -> None:
+    settings = Settings(database_url=db_url, allowed_roots=(project_dir.parent.resolve(),))
+    repo = SqlRepository.from_url(db_url)
     project = repo.create_project("p", str(project_dir), "path")
     pending = repo.create_analysis(project.id)
     app = create_app(settings, repository=repo)
@@ -170,12 +170,12 @@ def test_pagination_validation(client: TestClient) -> None:
     assert client.get("/projects", params={"limit": 501}).status_code == 422
 
 
-def test_restart_marks_interrupted_analyses_failed(project_dir: Path) -> None:
-    repo = SqlRepository.from_url("sqlite://")
+def test_restart_marks_interrupted_analyses_failed(project_dir: Path, db_url: str) -> None:
+    repo = SqlRepository.from_url(db_url)
     project = repo.create_project("p", str(project_dir), "path")
     stuck = repo.create_analysis(project.id)
-    repo.mark_running(stuck.id)
-    with TestClient(create_app(Settings(database_url="sqlite://"), repository=repo)) as client:
+    assert repo.claim(stuck.id, "inline-old-process", lease_seconds=60)
+    with TestClient(create_app(Settings(database_url=db_url), repository=repo)) as client:
         body = client.get(f"/analyses/{stuck.id}").json()
     assert body["status"] == "failed"
     assert "restarted" in body["error"]

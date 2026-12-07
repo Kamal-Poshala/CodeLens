@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import sys
 from collections.abc import Callable, Sequence
@@ -99,7 +100,38 @@ def _build_parser() -> argparse.ArgumentParser:
         help="let the API analyze local folders under DIR (repeatable)",
     )
     serve.add_argument("--db", metavar="URL", help="database URL (default sqlite:///codelens.db)")
+    serve.add_argument(
+        "--queue",
+        action="store_true",
+        help="only enqueue analyses; run `codelens worker` processes to execute them",
+    )
+
+    worker = sub.add_parser("worker", help="process queued analyses (needs the [server] extra)")
+    worker.add_argument("--db", metavar="URL", help="database URL (default sqlite:///codelens.db)")
+    worker.add_argument("--once", action="store_true", help="drain the queue, then exit")
+
+    db = sub.add_parser("db", help="manage the database schema (migrations)")
+    db.add_argument("action", choices=["upgrade", "current", "downgrade"])
+    db.add_argument("revision", nargs="?", help="target revision (default: head for upgrade)")
+    db.add_argument("--db", metavar="URL", help="database URL (default sqlite:///codelens.db)")
     return parser
+
+
+def _configure_logging() -> None:
+    logging.basicConfig(
+        level=os.environ.get("CODELENS_LOG_LEVEL", "INFO").upper(),
+        format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+    )
+
+
+def _server_extra_missing() -> bool:
+    try:
+        import fastapi  # noqa: F401
+        import sqlalchemy  # noqa: F401
+    except ImportError:
+        print('codelens: install the server extra: pip install "codelens[server]"', file=sys.stderr)
+        return True
+    return False
 
 
 def _cmd_analyze(args: argparse.Namespace) -> int:
@@ -197,6 +229,9 @@ def _cmd_serve(args: argparse.Namespace) -> int:  # pragma: no cover - starts a 
         os.environ["CODELENS_ALLOWED_ROOTS"] = os.pathsep.join(roots)
     if args.db:
         os.environ["CODELENS_DATABASE_URL"] = args.db
+    if args.queue:
+        os.environ["CODELENS_EXECUTION"] = "queue"
+    _configure_logging()
     uvicorn.run(
         "codelens.api.app:create_app",
         factory=True,
@@ -204,6 +239,43 @@ def _cmd_serve(args: argparse.Namespace) -> int:  # pragma: no cover - starts a 
         port=args.port,
         reload=args.reload,
     )
+    return EXIT_OK
+
+
+def _cmd_worker(args: argparse.Namespace) -> int:  # pragma: no cover - long-running
+    if _server_extra_missing():
+        return EXIT_USAGE
+    from codelens.worker import run_worker
+
+    if args.db:
+        os.environ["CODELENS_DATABASE_URL"] = args.db
+    _configure_logging()
+    return run_worker(once=args.once)
+
+
+def _cmd_db(args: argparse.Namespace) -> int:
+    if _server_extra_missing():
+        return EXIT_USAGE
+    from codelens.api.settings import Settings
+    from codelens.storage import migrate
+    from codelens.storage.sql import create_db_engine
+
+    url = args.db or Settings.from_env().database_url
+    engine = create_db_engine(url)
+    try:
+        if args.action == "upgrade":
+            migrate.upgrade(engine, args.revision or "head")
+        elif args.action == "downgrade":
+            if not args.revision:
+                print("codelens: downgrade needs a target revision", file=sys.stderr)
+                return EXIT_USAGE
+            migrate.downgrade(engine, args.revision)
+        current = migrate.current_revision(engine)
+        head = migrate.head_revision()
+        state = "up to date" if current == head else f"head is {head}"
+        print(f"database revision: {current or 'empty'} ({state})")
+    finally:
+        engine.dispose()
     return EXIT_OK
 
 
@@ -219,6 +291,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "analyze": _cmd_analyze,
         "compare": _cmd_compare,
         "serve": _cmd_serve,
+        "worker": _cmd_worker,
+        "db": _cmd_db,
         "languages": _cmd_languages,
     }
     return commands[args.command](args)

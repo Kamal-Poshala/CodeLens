@@ -1,0 +1,69 @@
+# The full platform: PostgreSQL, a one-shot migration job, the API (queue mode)
+# and two workers. Start it with:   docker compose up --build
+# Then open http://localhost:8000/docs
+#
+# Local folders under ${CODELENS_PROJECTS:-.} are mounted read-only at /projects
+# and may be analyzed as e.g. {"source": "/projects"}.
+
+x-codelens: &codelens
+  build: .
+  image: codelens:local
+  environment: &env
+    CODELENS_DATABASE_URL: postgresql+psycopg://codelens:${POSTGRES_PASSWORD:-codelens}@db:5432/codelens
+    CODELENS_EXECUTION: queue
+    CODELENS_AUTO_MIGRATE: "false" # the migrate service owns schema changes
+    CODELENS_ALLOWED_ROOTS: /projects
+    CODELENS_LOG_LEVEL: INFO
+  volumes:
+    - ${CODELENS_PROJECTS:-.}:/projects:ro
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: codelens
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-codelens}
+      POSTGRES_DB: codelens
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U codelens -d codelens"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    <<: *codelens
+    command: ["codelens", "db", "upgrade"]
+    healthcheck:
+      disable: true
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    <<: *codelens
+    command: ["codelens", "serve", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "${CODELENS_PORT:-8000}:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  worker:
+    <<: *codelens
+    command: ["codelens", "worker"]
+    healthcheck:
+      disable: true
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    deploy:
+      replicas: 2
+    stop_grace_period: 2m # let a running analysis finish on shutdown
+    restart: unless-stopped
+
+volumes:
+  pgdata:

@@ -38,6 +38,10 @@ class NotFoundError(StorageError):
     pass
 
 
+class LeaseLostError(StorageError):
+    """The worker no longer owns the analysis (its lease expired and it was reclaimed)."""
+
+
 @dataclass
 class Project:
     id: int
@@ -58,6 +62,8 @@ class AnalysisRecord:
     error: str | None = None
     revision: str | None = None  # git commit of the analyzed tree, when known
     summary: dict[str, Any] | None = None  # headline numbers once completed
+    attempts: int = 0  # how many times a worker has claimed it
+    worker_id: str | None = None  # the worker that holds (or last held) it
 
     @property
     def duration_seconds(self) -> float | None:
@@ -127,6 +133,14 @@ class Repository(ABC):
     def close(self) -> None:  # noqa: B027 - optional hook, not abstract
         """Release connections. Safe to call more than once."""
 
+    def ping(self) -> bool:
+        """True if the backing store is reachable (used by readiness checks)."""
+        return True
+
+    def schema_is_current(self) -> bool:
+        """True if no migrations are pending."""
+        return True
+
     # ---- projects ---------------------------------------------------------
     @abstractmethod
     def create_project(self, name: str, source: str, source_type: SourceType) -> Project: ...
@@ -144,16 +158,36 @@ class Repository(ABC):
     @abstractmethod
     def create_analysis(self, project_id: int) -> AnalysisRecord: ...
 
+    # A worker *claims* an analysis before working on it. The claim is atomic
+    # (two workers can never both win) and carries a lease: if the worker dies,
+    # the lease expires and another worker may reclaim the analysis, up to
+    # ``max_attempts`` claims in total.
     @abstractmethod
-    def mark_running(self, analysis_id: int) -> None: ...
+    def claim(self, analysis_id: int, worker_id: str, lease_seconds: float) -> bool:
+        """Claim one specific pending analysis. False if it is not claimable."""
+
+    @abstractmethod
+    def claim_next(
+        self, worker_id: str, lease_seconds: float, max_attempts: int
+    ) -> AnalysisRecord | None:
+        """Claim the oldest pending analysis, or one whose lease expired."""
+
+    @abstractmethod
+    def renew_lease(self, analysis_id: int, worker_id: str, lease_seconds: float) -> bool:
+        """Extend the lease while working. False if the worker lost the analysis."""
 
     @abstractmethod
     def save_result(
-        self, analysis_id: int, report: ProjectReport, revision: str | None = None
-    ) -> AnalysisRecord: ...
+        self,
+        analysis_id: int,
+        report: ProjectReport,
+        revision: str | None = None,
+        worker_id: str | None = None,
+    ) -> AnalysisRecord:
+        """Store a completed report. With ``worker_id``, raises LeaseLostError if not owner."""
 
     @abstractmethod
-    def mark_failed(self, analysis_id: int, error: str) -> None: ...
+    def mark_failed(self, analysis_id: int, error: str, worker_id: str | None = None) -> None: ...
 
     @abstractmethod
     def fail_unfinished(self, reason: str) -> int:

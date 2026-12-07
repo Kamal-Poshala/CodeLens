@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import (
@@ -25,13 +25,16 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    and_,
     create_engine,
     event,
     func,
+    or_,
     select,
+    update,
 )
 from sqlalchemy.engine import Engine
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import (
     DeclarativeBase,
     Mapped,
@@ -51,6 +54,7 @@ from codelens.storage.repository import (
     FileRow,
     FunctionQuery,
     FunctionRow,
+    LeaseLostError,
     NotFoundError,
     Page,
     Project,
@@ -95,12 +99,19 @@ class AnalysisRow(Base):
     project_id: Mapped[int] = mapped_column(
         ForeignKey("projects.id", ondelete="CASCADE"), index=True
     )
-    status: Mapped[str] = mapped_column(String(20), default=AnalysisStatus.PENDING.value)
+    status: Mapped[str] = mapped_column(
+        String(20), default=AnalysisStatus.PENDING.value, index=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     error: Mapped[str | None] = mapped_column(Text)
     revision: Mapped[str | None] = mapped_column(String(64))
+
+    # job queue bookkeeping (migration 0002)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    worker_id: Mapped[str | None] = mapped_column(String(200))
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     # headline numbers, denormalized for cheap history/trend queries
     files: Mapped[int | None] = mapped_column(Integer)
@@ -185,16 +196,33 @@ class SqlRepository(Repository):
         self._sessions = sessionmaker(engine, expire_on_commit=False)
 
     @classmethod
-    def from_url(cls, url: str) -> SqlRepository:
+    def from_url(cls, url: str, migrate: bool = True) -> SqlRepository:
+        """Connect, and by default bring the schema up to date with Alembic."""
         repo = cls(create_db_engine(url))
-        repo.create_schema()
+        if migrate:
+            repo.migrate()
         return repo
+
+    def migrate(self) -> None:
+        from codelens.storage.migrate import upgrade
+
+        upgrade(self.engine)
 
     def close(self) -> None:
         self.engine.dispose()
 
-    def create_schema(self) -> None:
-        Base.metadata.create_all(self.engine)
+    def schema_is_current(self) -> bool:
+        from codelens.storage.migrate import is_up_to_date
+
+        return is_up_to_date(self.engine)
+
+    def ping(self) -> bool:
+        try:
+            with self.engine.connect() as connection:
+                connection.execute(select(1))
+            return True
+        except Exception:
+            return False
 
     @contextmanager
     def _session(self) -> Iterator[Session]:
@@ -224,6 +252,8 @@ class SqlRepository(Repository):
             error=row.error,
             revision=row.revision,
             summary=row.summary,
+            attempts=row.attempts or 0,
+            worker_id=row.worker_id,
         )
 
     def _get_analysis_row(self, session: Session, analysis_id: int) -> AnalysisRow:
@@ -274,18 +304,122 @@ class SqlRepository(Repository):
             s.flush()
             return self._analysis(row)
 
-    def mark_running(self, analysis_id: int) -> None:
-        with self._session() as s:
-            row = self._get_analysis_row(s, analysis_id)
-            row.status = AnalysisStatus.RUNNING.value
-            row.started_at = _utcnow()
+    # ---- job queue ------------------------------------------------------
+    def _try_claim(
+        self, s: Session, row_id: int, seen_status: str, worker_id: str, lease_seconds: float
+    ) -> bool:
+        """Compare-and-set: succeeds only if nobody changed the row since we looked.
 
-    def mark_failed(self, analysis_id: int, error: str) -> None:
+        A single conditional UPDATE is atomic on every database, so two workers
+        racing for the same analysis cannot both see ``rowcount == 1``.
+        """
+        now = _utcnow()
+        conditions = [AnalysisRow.id == row_id, AnalysisRow.status == seen_status]
+        if seen_status == AnalysisStatus.RUNNING.value:
+            conditions.append(AnalysisRow.lease_expires_at < now)
+        result = s.execute(
+            update(AnalysisRow)
+            .where(*conditions)
+            .values(
+                status=AnalysisStatus.RUNNING.value,
+                worker_id=worker_id,
+                attempts=AnalysisRow.attempts + 1,
+                started_at=now,
+                lease_expires_at=now + timedelta(seconds=lease_seconds),
+                error=None,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        return result.rowcount == 1  # type: ignore[attr-defined, no-any-return]
+
+    def claim(self, analysis_id: int, worker_id: str, lease_seconds: float) -> bool:
         with self._session() as s:
-            row = self._get_analysis_row(s, analysis_id)
+            return self._try_claim(
+                s, analysis_id, AnalysisStatus.PENDING.value, worker_id, lease_seconds
+            )
+
+    def claim_next(
+        self, worker_id: str, lease_seconds: float, max_attempts: int
+    ) -> AnalysisRecord | None:
+        now = _utcnow()
+        claimable = or_(
+            AnalysisRow.status == AnalysisStatus.PENDING.value,
+            and_(
+                AnalysisRow.status == AnalysisStatus.RUNNING.value,
+                AnalysisRow.lease_expires_at < now,
+            ),
+        )
+        try:
+            return self._claim_next(claimable, now, worker_id, lease_seconds, max_attempts)
+        except OperationalError as exc:
+            # SQLite allows one writer: a worker that lost the race sees
+            # "database is locked". Nothing was claimed; it will poll again.
+            if "locked" in str(exc).lower():
+                return None
+            raise
+
+    def _claim_next(
+        self,
+        claimable: Any,
+        now: datetime,
+        worker_id: str,
+        lease_seconds: float,
+        max_attempts: int,
+    ) -> AnalysisRecord | None:
+        with self._session() as s:
+            candidates = s.execute(
+                select(AnalysisRow.id, AnalysisRow.status, AnalysisRow.attempts)
+                .where(claimable)
+                .order_by(AnalysisRow.id)
+                .limit(10)
+            ).all()
+            for row_id, status, attempts in candidates:
+                if status == AnalysisStatus.RUNNING.value and attempts >= max_attempts:
+                    # its worker died `max_attempts` times: stop retrying
+                    s.execute(
+                        update(AnalysisRow)
+                        .where(AnalysisRow.id == row_id, AnalysisRow.status == status)
+                        .values(
+                            status=AnalysisStatus.FAILED.value,
+                            finished_at=now,
+                            lease_expires_at=None,
+                            error=f"gave up after {attempts} attempts: the worker stopped "
+                            "responding (crashed, killed or ran out of memory)",
+                        )
+                    )
+                    continue
+                if self._try_claim(s, row_id, status, worker_id, lease_seconds):
+                    return self._analysis(self._get_analysis_row(s, row_id))
+        return None
+
+    def renew_lease(self, analysis_id: int, worker_id: str, lease_seconds: float) -> bool:
+        with self._session() as s:
+            result = s.execute(
+                update(AnalysisRow)
+                .where(
+                    AnalysisRow.id == analysis_id,
+                    AnalysisRow.worker_id == worker_id,
+                    AnalysisRow.status == AnalysisStatus.RUNNING.value,
+                )
+                .values(lease_expires_at=_utcnow() + timedelta(seconds=lease_seconds))
+            )
+            return result.rowcount == 1  # type: ignore[attr-defined, no-any-return]
+
+    def _owned_row(self, s: Session, analysis_id: int, worker_id: str | None) -> AnalysisRow:
+        row = self._get_analysis_row(s, analysis_id)
+        if worker_id is not None and (
+            row.worker_id != worker_id or row.status != AnalysisStatus.RUNNING.value
+        ):
+            raise LeaseLostError(f"analysis {analysis_id} is no longer owned by worker {worker_id}")
+        return row
+
+    def mark_failed(self, analysis_id: int, error: str, worker_id: str | None = None) -> None:
+        with self._session() as s:
+            row = self._owned_row(s, analysis_id, worker_id)
             row.status = AnalysisStatus.FAILED.value
             row.error = error[:4000]
             row.finished_at = _utcnow()
+            row.lease_expires_at = None
 
     def fail_unfinished(self, reason: str) -> int:
         unfinished = (AnalysisStatus.PENDING.value, AnalysisStatus.RUNNING.value)
@@ -298,15 +432,20 @@ class SqlRepository(Repository):
             return len(rows)
 
     def save_result(
-        self, analysis_id: int, report: ProjectReport, revision: str | None = None
+        self,
+        analysis_id: int,
+        report: ProjectReport,
+        revision: str | None = None,
+        worker_id: str | None = None,
     ) -> AnalysisRecord:
         summary = {**report.summary(), "circular_dependencies": len(report.dependencies.cycles)}
         fan_in = report.dependencies.fan_in()
         fan_out = report.dependencies.fan_out()
         with self._session() as s:
-            row = self._get_analysis_row(s, analysis_id)
+            row = self._owned_row(s, analysis_id, worker_id)
             row.status = AnalysisStatus.COMPLETED.value
             row.finished_at = _utcnow()
+            row.lease_expires_at = None
             row.revision = revision
             row.files = summary["files"]
             row.code_lines = summary["lines"]["code"]

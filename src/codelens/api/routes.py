@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 
 from codelens import __version__
 from codelens.api.schemas import (
@@ -51,9 +51,29 @@ def _page(page: Any, model: type[Any]) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------- meta
-@router.get("/health", response_model=HealthOut, tags=["meta"])
+@router.get("/health", response_model=HealthOut, tags=["meta"], summary="Liveness")
 def health() -> dict[str, Any]:
     return {"status": "ok", "version": __version__, "languages": registry.languages}
+
+
+@router.get(
+    "/health/ready",
+    tags=["meta"],
+    summary="Readiness: database reachable and schema up to date",
+    responses={503: {"description": "Not ready"}},
+)
+def ready(service: Service) -> JSONResponse:
+    checks = {"database": service.repo.ping()}
+    checks["migrations"] = checks["database"] and service.repo.schema_is_current()
+    ok = all(checks.values())
+    return JSONResponse(
+        status_code=200 if ok else 503,
+        content={
+            "status": "ready" if ok else "not ready",
+            "checks": checks,
+            "execution": service.settings.execution,
+        },
+    )
 
 
 # ------------------------------------------------------------ projects
@@ -88,7 +108,9 @@ def delete_project(project_id: int, service: Service) -> Response:
 )
 def start_analysis(project_id: int, service: Service, background: BackgroundTasks) -> Any:
     record = service.start_analysis(project_id)
-    background.add_task(service.run_analysis, record.id)
+    if service.settings.execution == "inline":
+        background.add_task(service.run_analysis, record.id)
+    # in "queue" mode the record is already queued: a worker will claim it
     return record
 
 

@@ -1,5 +1,7 @@
 # CodeLens
 
+[![CI](https://github.com/Kamal-Poshala/CodeLens/actions/workflows/ci.yml/badge.svg)](https://github.com/Kamal-Poshala/CodeLens/actions/workflows/ci.yml)
+
 CodeLens reads a codebase and tells you useful things about it:
 
 - **What it contains**: files, languages, lines of code, functions, classes, documentation coverage.
@@ -30,6 +32,25 @@ CC  Rank  Function            Location
 Circular dependencies (5):
   _internal/resolution/resolvelib/candidates.py <-> _internal/resolution/resolvelib/factory.py
 ...
+```
+
+## Run the whole platform with Docker
+
+```bash
+docker compose up --build
+```
+
+This starts PostgreSQL, runs the database migrations, and starts the API plus two workers. Open http://localhost:8000/docs. The current folder is mounted read-only at `/projects`, so `{"source": "/projects"}` analyzes this repository. Point `CODELENS_PROJECTS` at another folder to analyze something else, and use `docker compose up --scale worker=4` for more workers.
+
+```
+            +------------------+   enqueue (INSERT)    +------------+
+ client --> |  API  (FastAPI)  | --------------------> | PostgreSQL |
+            +------------------+                       |  analyses  |
+                                  claim / renew lease  |  (queue)   |
+            +------------------+ <-------------------> |  reports   |
+            | worker  x N      |   save results        +------------+
+            | clone + analyze  |
+            +------------------+
 ```
 
 ## Install
@@ -90,6 +111,17 @@ curl "localhost:8000/analyses/1/functions?min_complexity=15&path_prefix=src/flas
 | `GET /analyses/{id}/compare?base={id}` | What changed since an earlier analysis |
 | `POST /snippets/analyze` | Analyze one file sent in the body, synchronously |
 
+`codelens serve` runs analyses inside the API process, which is all you need on one machine. For a deployment, run `codelens serve --queue` and as many `codelens worker` processes as you like. They share nothing but the database.
+
+```bash
+codelens db upgrade        # apply schema migrations (also done automatically on startup)
+codelens serve --queue     # API only enqueues
+codelens worker            # claims and runs analyses; Ctrl+C finishes the current one first
+codelens worker --once     # drain the queue and exit (handy for cron or CI)
+```
+
+`GET /health` is the liveness check. `GET /health/ready` returns 503 until the database is reachable and fully migrated.
+
 Configuration comes from environment variables:
 
 | Variable | Default | Meaning |
@@ -99,6 +131,12 @@ Configuration comes from environment variables:
 | `CODELENS_ALLOW_GIT` | `true` | Allow `https://` git sources |
 | `CODELENS_WORKSPACE` | system temp | Where git sources are cloned |
 | `CODELENS_CLONE_TIMEOUT` | `120` | Seconds before a clone is abandoned |
+| `CODELENS_EXECUTION` | `inline` | `inline` (API runs analyses) or `queue` (workers do) |
+| `CODELENS_LEASE_SECONDS` | `300` | How long a worker's claim lasts without renewal |
+| `CODELENS_MAX_ATTEMPTS` | `3` | Claims before an analysis whose workers keep dying is failed |
+| `CODELENS_POLL_INTERVAL` | `2` | Seconds an idle worker waits between polls |
+| `CODELENS_AUTO_MIGRATE` | `true` | Apply migrations on startup (compose turns this off and uses a migration job) |
+| `CODELENS_LOG_LEVEL` | `INFO` | Log level for `serve` and `worker` |
 
 ## What the metrics mean
 
@@ -114,12 +152,14 @@ Configuration comes from environment variables:
 ## Architecture
 
 ```
-                                  REST API (FastAPI)
-                                  routes -> AnalysisService -> Repository (ABC)
-                                                 |                 |
-            CLI (argparse)                       |           SqlRepository
-                 \                               |        (SQLAlchemy: SQLite/Postgres)
-                  v                              v
+                      REST API (FastAPI)        Worker (codelens worker)
+                      routes ----------> AnalysisService <--------'
+                                         |    (claim, lease, run)
+                                         |                 Repository (ABC)
+            CLI (argparse)               |                       |
+                 \                       |                 SqlRepository + Alembic
+                  \                      |              (SQLAlchemy: SQLite/Postgres)
+                  v                      v
        prepare_source (folder | git clone) -> ProjectAnalyzer.analyze(root, config) -> ProjectReport
                                                                     compare_reports(base, head)
                   |            |             |
@@ -146,9 +186,12 @@ src/codelens/
   compare.py          diff two reports: metric deltas, worse/better functions, new cycles
   sources.py          local folder validation and safe shallow git clones
   cli.py              thin argparse layer
+  worker.py           queue worker: poll, claim, run, graceful shutdown on SIGTERM
   storage/
     repository.py     Repository interface + domain records (Project, AnalysisRecord)
-    sql.py            SQLAlchemy models and the SqlRepository implementation
+    sql.py            SQLAlchemy models, SqlRepository, atomic claims and leases
+    migrate.py        run Alembic migrations from code
+  migrations/         Alembic environment and versioned schema migrations
   api/
     app.py            create_app() factory: wiring, lifespan, error-to-status mapping
     routes.py         HTTP endpoints only; no business rules
@@ -173,7 +216,18 @@ src/codelens/
 
 **Each analysis is stored twice, on purpose.** The full report is kept as JSON so any report can be rebuilt exactly. Every file and function is also a row with indexes, so "functions over complexity 20 under `src/api/`" is a SQL query, not a scan through a large JSON document. Headline numbers are copied onto the analysis row so history and trend queries never touch the big columns.
 
-**Long work happens off the request.** Starting an analysis returns `202 Accepted` with an ID to poll. Failures are recorded on the analysis (with the reason) instead of crashing the worker, and on startup any analysis a restart cut short is marked failed instead of staying "running" forever. Stage 3 will replace the in-process background task with a proper job queue; the service API stays the same.
+**Long work happens off the request.** Starting an analysis returns `202 Accepted` with an ID to poll. Failures are recorded on the analysis, with the reason, instead of crashing the worker.
+
+**The job queue is the database.** Pending analyses are rows, so there is no Redis or broker to run.
+- *Claiming is a compare-and-set.* A worker claims a job with `UPDATE ... WHERE id = ? AND status = 'pending'`. That single statement is atomic on SQLite and PostgreSQL, so two workers can never both win; a test races six threads over thirty jobs to prove it.
+- *A claim is a lease.* A heartbeat thread renews it while the worker runs. If the worker crashes or is killed, the lease expires and another worker reclaims the job.
+- *Retries are capped.* After `CODELENS_MAX_ATTEMPTS` claims the job is failed with an explanation, so a repo that crashes every worker can't loop forever.
+- *Stale workers can't overwrite.* A worker that lost its lease gets `LeaseLostError` when it tries to save, so a late result never replaces the current one.
+- *Shutdown is graceful.* `SIGTERM` lets the current analysis finish.
+
+**Versioned schema.** Alembic migrations ship inside the package, so an installed CodeLens can migrate its own database with `codelens db upgrade`. A test checks that applying the migrations builds exactly the schema the models declare, so a model change without a migration fails CI. Another test upgrades a Stage 2 database in place.
+
+**Container image.** The build is multi-stage: wheels are built first, and the runtime image has no compilers, runs as a non-root user and includes a health check. In compose, a one-shot `migrate` service owns schema changes, and the API and workers wait for it to finish.
 
 **Untrusted input is fenced in.** The API reads local folders only under configured roots (`..` tricks are resolved first), and git sources must be credential-free `https://` URLs. Git runs with prompts disabled, only the https protocol allowed, a timeout, and a shallow clone that is always deleted afterwards.
 
@@ -207,22 +261,37 @@ Then import the module in `parsers/__init__.py` and add `tree-sitter-go` to the 
 ## Development
 
 ```bash
-pytest --cov=codelens     # 85 tests, ~95% coverage
+pytest --cov=codelens     # 100 tests, ~95% coverage (in-memory SQLite)
+# the storage, API, queue and migration tests can also run on PostgreSQL:
+CODELENS_TEST_DATABASE_URL=postgresql+psycopg://user:pass@localhost/test pytest tests/test_queue.py
 ruff check src tests && ruff format --check src tests
 mypy src                  # strict mode
 ```
+
+### Continuous integration
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every push and pull request:
+
+| Job | What it checks |
+|---|---|
+| Lint and type-check | `ruff format`, `ruff check`, `mypy --strict` |
+| Tests | Python 3.10–3.13 on Linux, plus Windows |
+| Tests on PostgreSQL | storage, API, queue and migration tests against a real Postgres service |
+| CodeLens on itself | fails if any function's complexity exceeds 20; on pull requests, compares against the base branch and fails on new hotspots or import cycles; posts the report to the job summary |
+| Docker | builds the image, starts the full compose stack, runs [`scripts/smoke_test.py`](scripts/smoke_test.py) through the API |
+| Publish | on `v*` tags only, pushes the image to GitHub Container Registry |
 
 ## Roadmap
 
 1. **CLI analyzer** - done: multi-language parsing, metrics, dependency graph, text/JSON/Markdown reports, CI gate.
 2. **REST service + database** - done: FastAPI service, SQLAlchemy storage, background analyses of folders or git URLs, queryable functions/files, history, trends and run-to-run comparison.
-3. **Containerized platform + CI/CD** - Docker image, docker-compose with PostgreSQL, a job queue for analyses, database migrations, and a CI pipeline where CodeLens gates its own complexity.
+3. **Containerized platform + CI/CD** - done: Docker image, docker-compose with PostgreSQL, database-backed job queue with leases and retries, Alembic migrations, and a CI pipeline (multi-version tests, Postgres tests, end-to-end container test, CodeLens gating its own complexity).
 4. **RAG / LLM layer** - index functions and classes, retrieve the relevant code for a question, and have a language model answer from the actual source.
 
 ## Known limitations
 
 - Java classes in the same package can use each other without an import; those edges are not detected yet.
 - JavaScript resolution covers relative imports; path aliases (`@/components`) and TypeScript are not handled yet.
-- Background analyses run inside the API process: they are lost if it restarts (and are then marked failed). A separate worker queue is planned for stage 3.
-- The schema is created with `create_all`; versioned migrations (Alembic) arrive with PostgreSQL in stage 3.
+- Idle workers poll the database every few seconds. That is plenty for analysis jobs, but a very busy system would use PostgreSQL `LISTEN/NOTIFY` or a broker instead.
+- The API has no authentication yet. Run it on a private network, or behind a proxy that authenticates.
 - Python imports are resolved against every suffix of a file's path, so two modules with the same name reached by a short import are reported as unresolved rather than guessed.

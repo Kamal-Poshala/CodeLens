@@ -45,6 +45,8 @@ class AnalysisOut(_FromAttributes):
     error: str | None
     revision: str | None = Field(description="Commit SHA analyzed, for git sources")
     summary: dict[str, Any] | None
+    attempts: int = Field(description="Times a worker claimed it (more than 1 = retried)")
+    worker_id: str | None = Field(description="Worker that ran (or is running) it")
 
 
 class PageOut(BaseModel, Generic[T]):
